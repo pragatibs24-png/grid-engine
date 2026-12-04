@@ -1,0 +1,804 @@
+"""GridGuard - Smart-Grid Micro-Outage & Load-Shedding Telemetry Engine (single-file AWS Lambda, Python 3.12).
+
+Routes: / landing, /login, /app (protected control room), /logout, /health,
+        /latest /simulate /api/decision /api/me (session), /telemetry (x-api-key).
+Env vars: TABLE_NAME (grid_readings), API_KEY, SESSION_SECRET, ADMIN_PASSWORD, OPERATOR_PASSWORD, SHOW_DEMO_HINT (1/0)
+DynamoDB: partition key substation_id (String), sort key timestamp (String). Needs Query + PutItem.
+"""
+import base64
+import hashlib
+import hmac
+import time
+import json
+import os
+import random
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import boto3
+from boto3.dynamodb.conditions import Key
+
+TABLE = boto3.resource("dynamodb").Table(os.environ.get("TABLE_NAME", "grid_readings"))
+API_KEY = os.environ.get("API_KEY", "")
+
+SUBSTATIONS = ["SS-DVG-01", "SS-DVG-02", "SS-DVG-03", "SS-HBL-01"]
+FEEDERS = [
+    {"id": "F1-residential", "type": "residential", "load_mw": 12.0},
+    {"id": "F2-commercial", "type": "commercial", "load_mw": 9.0},
+    {"id": "F3-industrial", "type": "industrial", "load_mw": 15.0},
+    {"id": "F4-hospital", "type": "critical", "load_mw": 6.0},
+]
+PRIORITY = {"residential": 1, "commercial": 2, "industrial": 3, "critical": 99}
+
+# ---- thresholds ----
+LOAD_WARN, LOAD_CRIT = 90.0, 100.0
+VOLT_WARN, VOLT_CRIT = (0.95, 1.05), (0.90, 1.10)
+TEMP_WARN, TEMP_CRIT = 85.0, 100.0
+HORIZON_MIN = 10
+
+
+# ---------------- detection logic ----------------
+def validate(r):
+    for k in ("substation_id", "load_pct", "voltage_pu", "temp_c"):
+        if k not in r:
+            return f"missing field: {k}"
+    if r["substation_id"] not in SUBSTATIONS:
+        return "unknown substation_id"
+    try:
+        load, volt, temp = float(r["load_pct"]), float(r["voltage_pu"]), float(r["temp_c"])
+    except (TypeError, ValueError):
+        return "load_pct, voltage_pu, temp_c must be numbers"
+    if not 0 <= load <= 300:
+        return "load_pct out of range 0-300"
+    if not 0.5 <= volt <= 1.5:
+        return "voltage_pu out of range 0.5-1.5"
+    if not -40 <= temp <= 250:
+        return "temp_c out of range"
+    return None
+
+
+def fault(t, sev, msg):
+    return {"type": t, "severity": sev, "message": msg}
+
+
+def detect_faults(load, volt, temp):
+    out = []
+    if load > LOAD_CRIT:
+        out.append(fault("OVERLOAD", "CRITICAL", f"Load {load:.0f}% exceeds capacity"))
+    elif load > LOAD_WARN:
+        out.append(fault("OVERLOAD", "WARNING", f"Load {load:.0f}% above {LOAD_WARN:.0f}%"))
+    if volt < VOLT_CRIT[0] or volt > VOLT_CRIT[1]:
+        out.append(fault("VOLTAGE", "CRITICAL", f"Voltage {volt:.3f} pu far outside safe band"))
+    elif volt < VOLT_WARN[0] or volt > VOLT_WARN[1]:
+        out.append(fault("VOLTAGE", "WARNING", f"Voltage {volt:.3f} pu outside {VOLT_WARN[0]}-{VOLT_WARN[1]}"))
+    if temp > TEMP_CRIT:
+        out.append(fault("OVERHEAT", "CRITICAL", f"Transformer {temp:.0f} C exceeds {TEMP_CRIT:.0f} C"))
+    elif temp > TEMP_WARN:
+        out.append(fault("OVERHEAT", "WARNING", f"Transformer {temp:.0f} C above {TEMP_WARN:.0f} C"))
+    return out
+
+
+def minutes(ts):
+    return datetime.fromisoformat(ts).timestamp() / 60.0
+
+
+def early_warning(sid, ts, temp):
+    """Innovation: look at the last few readings; predict minutes until critical temperature."""
+    prev = TABLE.query(KeyConditionExpression=Key("substation_id").eq(sid),
+                       ScanIndexForward=False, Limit=4)["Items"]
+    pts = [(minutes(p["timestamp"]), float(p["temp_c"])) for p in reversed(prev)]
+    pts.append((minutes(ts), temp))
+    if len(pts) < 3:
+        return None
+    (t0, y0), (t1, y1) = pts[0], pts[-1]
+    if t1 <= t0 or y1 >= TEMP_CRIT:
+        return None
+    slope = (y1 - y0) / (t1 - t0)
+    if slope <= 0:
+        return None
+    eta = (TEMP_CRIT - y1) / slope
+    return eta if eta <= HORIZON_MIN else None
+
+
+def recommend(sid, load, faults):
+    need = [f for f in faults if f["type"] in ("OVERLOAD", "OVERHEAT", "EARLY_WARNING")]
+    if not need:
+        return None
+    total = sum(f["load_mw"] for f in FEEDERS)
+    to_shed = total * max(load - 85.0, 5.0) / max(load, 1.0)
+    cands = sorted([f for f in FEEDERS if PRIORITY[f["type"]] < 99],
+                   key=lambda f: (PRIORITY[f["type"]], -f["load_mw"]))
+    chosen, shed = [], 0.0
+    for f in cands:
+        if shed >= to_shed:
+            break
+        chosen.append(f["id"])
+        shed += f["load_mw"]
+    crit = any(f["severity"] == "CRITICAL" for f in need)
+    mins = 30 if crit else 15
+    return {"shed_feeders": chosen, "shed_mw": round(shed, 1), "duration_min": mins,
+            "protected": [f["id"] for f in FEEDERS if f["type"] == "critical"],
+            "message": f"{sid}: shed {', '.join(chosen)} (~{shed:.0f} MW) for {mins} min. "
+                       "Critical feeders protected. Operator approval required."}
+
+
+def process_reading(r):
+    err = validate(r)
+    if err:
+        raise ValueError(err)
+    sid = r["substation_id"]
+    load, volt, temp = float(r["load_pct"]), float(r["voltage_pu"]), float(r["temp_c"])
+    ts = r.get("timestamp") or datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    faults = detect_faults(load, volt, temp)
+    eta = early_warning(sid, ts, temp)
+    if eta is not None:
+        faults.append(fault("EARLY_WARNING", "WARNING", f"Temperature trend: critical in ~{eta:.0f} min"))
+    status = ("CRITICAL" if any(f["severity"] == "CRITICAL" for f in faults)
+              else "WARNING" if faults else "NORMAL")
+    item = {"substation_id": sid, "timestamp": ts, "load_pct": load, "voltage_pu": volt,
+            "temp_c": temp, "status": status, "faults": faults,
+            "recommendation": recommend(sid, load, faults)}
+    TABLE.put_item(Item=json.loads(json.dumps(item), parse_float=Decimal))
+    return item
+
+
+def fake_reading(sid):
+    stress = random.choice([0, 0, 0, 0.4, 0.8, 1.0])
+    return {"substation_id": sid,
+            "load_pct": round(random.uniform(55, 85) + stress * 45, 1),
+            "voltage_pu": round(random.uniform(0.97, 1.03) - stress * 0.08, 3),
+            "temp_c": round(random.uniform(60, 80) + stress * 35, 1)}
+
+
+def get_latest():
+    subs, alerts = [], []
+    for sid in SUBSTATIONS:
+        items = TABLE.query(KeyConditionExpression=Key("substation_id").eq(sid),
+                            ScanIndexForward=False, Limit=15)["Items"]
+        if items:
+            latest = dict(items[0])
+            latest["history"] = [{"timestamp": i["timestamp"], "load_pct": i["load_pct"],
+                                  "voltage_pu": i["voltage_pu"], "temp_c": i["temp_c"]}
+                                 for i in reversed(items)]
+            subs.append(latest)
+        alerts += [i for i in items if i.get("faults")]
+    alerts.sort(key=lambda i: i["timestamp"], reverse=True)
+    return {"substations": subs, "alerts": alerts[:12],
+            "server_time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
+# ---------------- HTTP plumbing ----------------
+def _num(o):
+    if isinstance(o, Decimal):
+        return float(o)
+    raise TypeError(type(o))
+
+
+
+def _num(o):
+    if isinstance(o, Decimal):
+        return float(o)
+    raise TypeError(type(o))
+
+
+# ---------------- auth / sessions ----------------
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "change-me-" + os.environ.get("API_KEY", "dev"))
+USERS = {
+    "admin": {"password": os.environ.get("ADMIN_PASSWORD", "Grid@2026"), "role": "admin"},
+    "operator": {"password": os.environ.get("OPERATOR_PASSWORD", "Operator@2026"), "role": "operator"},
+}
+SHOW_HINT = os.environ.get("SHOW_DEMO_HINT", "1") == "1"
+SESSION_TTL = 8 * 3600
+
+
+def _sig(data):
+    return hmac.new(SESSION_SECRET.encode(), data.encode(), hashlib.sha256).hexdigest()
+
+
+def sign(user, role):
+    payload = base64.urlsafe_b64encode(json.dumps(
+        {"u": user, "r": role, "exp": int(time.time()) + SESSION_TTL}).encode()).decode()
+    return payload + "." + _sig(payload)
+
+
+def verify(token):
+    try:
+        payload, sig = token.rsplit(".", 1)
+        if not hmac.compare_digest(sig, _sig(payload)):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(payload.encode()))
+        return data if data["exp"] > time.time() else None
+    except Exception:
+        return None
+
+
+def get_session(event):
+    for c in event.get("cookies") or []:
+        if c.startswith("gg_session="):
+            return verify(c.split("=", 1)[1])
+    return None
+
+
+SECURITY = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+            "Referrer-Policy": "same-origin", "Cache-Control": "no-store"}
+
+
+def reply(body, code=200, ctype="application/json", cookies=None, extra=None):
+    if ctype == "application/json":
+        body = json.dumps(body, default=_num)
+    h = dict(SECURITY)
+    h["Content-Type"] = ctype + "; charset=utf-8"
+    h.update(extra or {})
+    out = {"statusCode": code, "headers": h, "body": body}
+    if cookies:
+        out["cookies"] = cookies
+    return out
+
+
+def redirect(loc, cookies=None):
+    out = {"statusCode": 302, "headers": dict(SECURITY, Location=loc), "body": ""}
+    if cookies:
+        out["cookies"] = cookies
+    return out
+
+
+COOKIE_ATTRS = "; Path=/; HttpOnly; Secure; SameSite=Lax"
+
+
+def body_json(event):
+    body = event.get("body") or "{}"
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode()
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("JSON object expected")
+    return data
+
+
+def save_decision(sid, ts, status, user):
+    if status not in ("approved", "rejected"):
+        raise ValueError("decision must be approved or rejected")
+    res = TABLE.query(KeyConditionExpression=Key("substation_id").eq(sid) & Key("timestamp").eq(ts))
+    if not res["Items"]:
+        raise ValueError("reading not found")
+    item = res["Items"][0]
+    if not item.get("recommendation"):
+        raise ValueError("no recommendation on this reading")
+    if item.get("decision"):
+        raise ValueError("already decided")
+    item["decision"] = {"status": status, "by": user,
+                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    TABLE.put_item(Item=item)
+    return item["decision"]
+
+
+def lambda_handler(event, context):
+    http = event.get("requestContext", {}).get("http", {})
+    method, path = http.get("method", "GET"), event.get("rawPath", "/")
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    sess = get_session(event)
+    try:
+        if method == "GET" and path == "/":
+            return reply(LANDING_HTML, ctype="text/html")
+        if method == "GET" and path == "/health":
+            return reply({"status": "ok"})
+        if method == "GET" and path == "/login":
+            if sess:
+                return redirect("/app")
+            hint = ""
+            if SHOW_HINT:
+                hint = ('<div class="hint"><b>Demo accounts</b><br>Administrator: <b>admin</b> / <b>%s</b><br>'
+                        'Operator (view only): <b>operator</b> / <b>%s</b></div>'
+                        % (USERS["admin"]["password"], USERS["operator"]["password"]))
+            return reply(LOGIN_HTML.replace("__HINT__", hint), ctype="text/html")
+        if method == "POST" and path == "/api/login":
+            d = body_json(event)
+            u = USERS.get(str(d.get("username", "")).strip().lower())
+            time.sleep(0.4)
+            ok = u is not None and hmac.compare_digest(str(d.get("password", "")), u["password"])
+            if not ok:
+                return reply({"error": "Invalid username or password"}, 401)
+            name = str(d["username"]).strip().lower()
+            return reply({"ok": True, "role": u["role"]},
+                         cookies=["gg_session=" + sign(name, u["role"]) + COOKIE_ATTRS + "; Max-Age=%d" % SESSION_TTL])
+        if path == "/logout":
+            return redirect("/login", cookies=["gg_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"])
+        if method == "GET" and path == "/app":
+            if not sess:
+                return redirect("/login")
+            page = APP_HTML.replace("__USER__", sess["u"]).replace("__ROLE__", sess["r"])
+            return reply(page, ctype="text/html")
+        if method == "POST" and path == "/telemetry":
+            if not API_KEY or not hmac.compare_digest(headers.get("x-api-key", ""), API_KEY):
+                return reply({"error": "unauthorized"}, 401)
+            return reply(process_reading(body_json(event)), 201)
+        # everything below needs a logged-in session
+        if path in ("/api/me", "/latest", "/simulate", "/api/decision"):
+            if not sess:
+                return reply({"error": "login required"}, 401)
+            if method == "GET" and path == "/api/me":
+                return reply({"user": sess["u"], "role": sess["r"]})
+            if method == "GET" and path == "/latest":
+                return reply(get_latest())
+            if method == "POST" and path == "/simulate":
+                done = [process_reading(fake_reading(random.choice(SUBSTATIONS))) for _ in range(8)]
+                return reply({"created": len(done)})
+            if method == "POST" and path == "/api/decision":
+                if sess["r"] != "admin":
+                    return reply({"error": "Only administrators can approve or reject"}, 403)
+                d = body_json(event)
+                return reply({"decision": save_decision(str(d.get("substation_id", "")),
+                                                       str(d.get("timestamp", "")),
+                                                       str(d.get("decision", "")), sess["u"])})
+        return reply({"error": "not found"}, 404)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return reply({"error": str(exc)}, 400)
+    except Exception as exc:
+        print("ERROR", repr(exc))
+        return reply({"error": "internal error"}, 500)
+
+
+LANDING_HTML = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GridGuard - Smart-Grid Micro-Outage and Load-Shedding Engine</title>
+<meta name="description" content="Real-time substation monitoring, fault detection and load-shedding recommendations on AWS serverless.">
+<style>
+:root{--bg:#070d1a;--bg2:#0d1730;--card:#111c36;--card2:#16244a;--line:#233156;--text:#e8eefc;--muted:#8fa0c4;
+--ok:#22c55e;--warn:#f59e0b;--crit:#ef4444;--blue:#38bdf8;--violet:#a78bfa}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:"Segoe UI",system-ui,Arial,sans-serif;color:var(--text);min-height:100vh;line-height:1.5;
+background:radial-gradient(1200px 600px at 10% -10%,#16306b55,transparent),radial-gradient(900px 500px at 100% 0%,#5b21b633,transparent),var(--bg)}
+a{color:inherit;text-decoration:none}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);display:grid;place-items:center;box-shadow:0 8px 24px #2563eb55;flex:0 0 auto}
+button,.btn{display:inline-block;border:0;border-radius:10px;padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;
+background:linear-gradient(135deg,#2563eb,#4f46e5);box-shadow:0 6px 18px #2563eb44;transition:transform .15s,opacity .15s;font-family:inherit}
+button:hover,.btn:hover{transform:translateY(-1px)}
+.btn.ghost,button.ghost{background:var(--card);border:1px solid var(--line);box-shadow:none;color:var(--text)}
+button.on{background:linear-gradient(135deg,#16a34a,#15803d)}
+button.danger{background:linear-gradient(135deg,#dc2626,#b91c1c);box-shadow:none}
+button.sm{padding:7px 12px;font-size:12.5px}
+button:disabled{opacity:.6;cursor:wait}
+.badge{font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--ok);color:#052e16;letter-spacing:.5px;white-space:nowrap}
+.WARNING .badge,.badge.WARNING{background:var(--warn);color:#3b2400}
+.CRITICAL .badge,.badge.CRITICAL{background:var(--crit);color:#fff}
+.panel{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:18px}
+.empty{color:var(--muted);font-size:14px;padding:18px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+
+.wrap{max-width:1160px;margin:0 auto;padding:0 22px}
+nav.top{display:flex;justify-content:space-between;align-items:center;padding:20px 0}
+.brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:20px;letter-spacing:.3px}
+.links{display:flex;gap:26px;align-items:center;font-size:14.5px;color:var(--muted)}
+.links a:hover{color:var(--text)}
+@media(max-width:720px){.links a.l{display:none}}
+.hero{display:grid;grid-template-columns:1.1fr .9fr;gap:40px;align-items:center;padding:56px 0 64px}
+@media(max-width:900px){.hero{grid-template-columns:1fr}}
+.pill{display:inline-block;font-size:12.5px;color:#bcd4ff;background:#1d3a8a33;border:1px solid #2f4fa8;padding:6px 14px;border-radius:999px;margin-bottom:18px}
+h1.big{font-size:50px;line-height:1.1;letter-spacing:-.5px;margin-bottom:18px}
+@media(max-width:600px){h1.big{font-size:36px}}
+h1.big span{background:linear-gradient(90deg,#38bdf8,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:17.5px;color:var(--muted);max-width:560px;margin-bottom:28px}
+.cta{display:flex;gap:12px;flex-wrap:wrap}
+.cta .btn{padding:14px 24px;font-size:15px}
+.mock{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:20px;padding:20px;box-shadow:0 30px 80px #00000066}
+.mock h4{font-size:13px;color:var(--muted);margin-bottom:12px;text-transform:uppercase;letter-spacing:1px}
+.mrow{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-radius:12px;background:#0b1530;border:1px solid var(--line);margin-bottom:10px;font-size:14px;border-left:5px solid var(--ok)}
+.mrow.w{border-left-color:var(--warn)}.mrow.c{border-left-color:var(--crit)}
+.mrow small{display:block;color:var(--muted);font-size:12px}
+.advice{margin-top:12px;padding:12px;border-radius:12px;border:1px solid #ef444477;background:#1b0f1a;font-size:13px;color:#fecaca}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;padding:10px 0 60px}
+.stat{text-align:center;padding:22px;border:1px solid var(--line);border-radius:16px;background:var(--card)}
+.stat b{display:block;font-size:34px;background:linear-gradient(90deg,#38bdf8,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
+.stat span{color:var(--muted);font-size:13.5px}
+section.s{padding:56px 0}
+.eyebrow{color:var(--blue);font-size:13px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase}
+h2.t{font-size:34px;margin:8px 0 14px;letter-spacing:-.3px}
+.sub{color:var(--muted);max-width:640px;margin-bottom:34px;font-size:16px}
+.feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:18px}
+.f{padding:24px;border-radius:16px;border:1px solid var(--line);background:linear-gradient(160deg,var(--card),var(--card2))}
+.ic{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;margin-bottom:14px;background:#2563eb26;border:1px solid #2f4fa8;font-size:20px}
+.f h3{font-size:18px;margin-bottom:8px}.f p{color:var(--muted);font-size:14.5px}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;counter-reset:s}
+.st{padding:24px;border-radius:16px;border:1px solid var(--line);background:var(--card);position:relative}
+.st:before{counter-increment:s;content:counter(s);display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,#2563eb,#7c3aed);font-weight:800;margin-bottom:14px}
+.st h3{font-size:17px;margin-bottom:6px}.st p{color:var(--muted);font-size:14px}
+.sec2{display:grid;grid-template-columns:1fr 1fr;gap:30px;align-items:center}
+@media(max-width:900px){.sec2{grid-template-columns:1fr}}
+.list{list-style:none}.list li{padding:12px 0 12px 34px;position:relative;border-bottom:1px solid var(--line);color:#cbd8f5;font-size:15px}
+.list li:before{content:"\2713";position:absolute;left:0;top:11px;width:22px;height:22px;border-radius:50%;background:#22c55e26;color:var(--ok);display:grid;place-items:center;font-size:13px}
+.band{margin:30px 0 60px;padding:44px;border-radius:24px;text-align:center;background:linear-gradient(135deg,#1d3a8a,#4c1d95);border:1px solid #4f46e5}
+.band h2{font-size:32px;margin-bottom:10px}.band p{color:#cdd9ff;margin-bottom:22px}
+.band .btn{background:#fff;color:#1e1b4b;box-shadow:none;padding:14px 26px}
+footer{border-top:1px solid var(--line);padding:26px 0 40px;color:var(--muted);font-size:13.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
+</style></head><body>
+<div class="wrap">
+<nav class="top">
+  <a href="/" class="brand"><div class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div>GridGuard</a>
+  <div class="links"><a class="l" href="#features">Features</a><a class="l" href="#how">How it works</a><a class="l" href="#security">Security</a><a class="btn" href="/login">Operator login</a></div>
+</nav>
+
+<section class="hero">
+  <div>
+    <div class="pill">Energy management &amp; smart infrastructure</div>
+    <h1 class="big">Spot grid faults in seconds. <span>Shed load intelligently.</span></h1>
+    <p class="lead">GridGuard collects live substation telemetry, detects overloads, voltage problems and transformer overheating, and recommends exactly which feeders to switch off, protecting hospitals and critical services first.</p>
+    <div class="cta"><a class="btn" href="/login">Open control room</a><a class="btn ghost" href="#how">See how it works</a></div>
+  </div>
+  <div class="mock">
+    <h4>Live preview</h4>
+    <div class="mrow"><div>SS-DVG-01<small>Load 82% &middot; 0.99 pu &middot; 71 C</small></div><span class="badge">NORMAL</span></div>
+    <div class="mrow w"><div>SS-DVG-03<small>Load 94% &middot; 0.96 pu &middot; 83 C</small></div><span class="badge WARNING">WARNING</span></div>
+    <div class="mrow c"><div>SS-DVG-02<small>Load 113% &middot; 0.93 pu &middot; 98 C</small></div><span class="badge CRITICAL">CRITICAL</span></div>
+    <div class="advice"><b>Recommendation:</b> shed F1-residential (about 12 MW) for 30 min. Hospital feeder protected. Operator approval required.</div>
+  </div>
+</section>
+
+<div class="stats">
+  <div class="stat"><b>3</b><span>fault types detected</span></div>
+  <div class="stat"><b>4 s</b><span>dashboard refresh</span></div>
+  <div class="stat"><b>0</b><span>servers to manage</span></div>
+  <div class="stat"><b>100%</b><span>critical feeders protected</span></div>
+</div>
+
+<section class="s" id="features">
+  <div class="eyebrow">Features</div><h2 class="t">Everything an operator needs on one screen</h2>
+  <p class="sub">From raw sensor readings to an approved action plan, without switching tools.</p>
+  <div class="feat">
+    <div class="f"><div class="ic">&#9889;</div><h3>Real-time fault detection</h3><p>Every reading is validated and checked against overload, voltage and transformer-temperature limits, with warning and critical levels.</p></div>
+    <div class="f"><div class="ic">&#128200;</div><h3>Early-warning trends</h3><p>Rising temperature is extrapolated to predict a breach minutes ahead, so operators can act before equipment is damaged.</p></div>
+    <div class="f"><div class="ic">&#129504;</div><h3>Priority-aware load shedding</h3><p>Recommendations switch off residential first, then commercial, then industrial. Critical feeders such as hospitals are never touched.</p></div>
+    <div class="f"><div class="ic">&#9989;</div><h3>Operator approval workflow</h3><p>Nothing is shed automatically. Administrators approve or reject each recommendation and the decision is recorded.</p></div>
+    <div class="f"><div class="ic">&#128274;</div><h3>Secure by design</h3><p>Signed session login with roles, API-key protected ingestion, strict input validation and least-privilege cloud access.</p></div>
+    <div class="f"><div class="ic">&#9729;</div><h3>Serverless and scalable</h3><p>Runs on AWS Lambda and DynamoDB, scaling automatically with load and costing nothing when idle.</p></div>
+  </div>
+</section>
+
+<section class="s" id="how">
+  <div class="eyebrow">How it works</div><h2 class="t">From sensor to decision in four steps</h2>
+  <p class="sub">A simple, auditable pipeline that every operator can understand.</p>
+  <div class="steps">
+    <div class="st"><h3>Substations report</h3><p>Sensors send load, voltage and temperature to a secure HTTPS endpoint protected by an API key.</p></div>
+    <div class="st"><h3>Cloud validates and detects</h3><p>AWS Lambda rejects bad data, applies the safety rules and checks the temperature trend.</p></div>
+    <div class="st"><h3>Advice is generated</h3><p>The engine picks the lowest-priority feeders to shed and protects critical ones.</p></div>
+    <div class="st"><h3>Operators decide</h3><p>The control room shows live status and lets administrators approve or reject the plan.</p></div>
+  </div>
+</section>
+
+<section class="s" id="security">
+  <div class="sec2">
+    <div><div class="eyebrow">Security and reliability</div><h2 class="t">Built for critical infrastructure</h2>
+    <p class="sub" style="margin-bottom:0">Power data is sensitive. Access is authenticated, writes are validated and every cloud permission is limited to what the app needs.</p></div>
+    <ul class="list">
+      <li>Signed, HttpOnly session cookies with role-based access</li>
+      <li>API-key protected telemetry ingestion endpoint</li>
+      <li>Input validation and unknown-device rejection</li>
+      <li>Least-privilege IAM permissions for the database</li>
+      <li>Human approval before any load is shed</li>
+      <li>Roadmap: Kinesis streaming, multi-region DR, Cognito SSO</li>
+    </ul>
+  </div>
+</section>
+
+<div class="band"><h2>See it running</h2><p>Sign in to the control room and watch live substations, alerts and recommendations.</p><a class="btn" href="/login">Open control room</a></div>
+
+<footer><div>GridGuard &middot; Built for CLOUDNEX 2K26, GM University</div><div>AWS Lambda &middot; DynamoDB &middot; Function URL (HTTPS)</div></footer>
+</div></body></html>
+'''
+
+
+LOGIN_HTML = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - GridGuard</title>
+<style>
+:root{--bg:#070d1a;--bg2:#0d1730;--card:#111c36;--card2:#16244a;--line:#233156;--text:#e8eefc;--muted:#8fa0c4;
+--ok:#22c55e;--warn:#f59e0b;--crit:#ef4444;--blue:#38bdf8;--violet:#a78bfa}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:"Segoe UI",system-ui,Arial,sans-serif;color:var(--text);min-height:100vh;line-height:1.5;
+background:radial-gradient(1200px 600px at 10% -10%,#16306b55,transparent),radial-gradient(900px 500px at 100% 0%,#5b21b633,transparent),var(--bg)}
+a{color:inherit;text-decoration:none}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);display:grid;place-items:center;box-shadow:0 8px 24px #2563eb55;flex:0 0 auto}
+button,.btn{display:inline-block;border:0;border-radius:10px;padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;
+background:linear-gradient(135deg,#2563eb,#4f46e5);box-shadow:0 6px 18px #2563eb44;transition:transform .15s,opacity .15s;font-family:inherit}
+button:hover,.btn:hover{transform:translateY(-1px)}
+.btn.ghost,button.ghost{background:var(--card);border:1px solid var(--line);box-shadow:none;color:var(--text)}
+button.on{background:linear-gradient(135deg,#16a34a,#15803d)}
+button.danger{background:linear-gradient(135deg,#dc2626,#b91c1c);box-shadow:none}
+button.sm{padding:7px 12px;font-size:12.5px}
+button:disabled{opacity:.6;cursor:wait}
+.badge{font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--ok);color:#052e16;letter-spacing:.5px;white-space:nowrap}
+.WARNING .badge,.badge.WARNING{background:var(--warn);color:#3b2400}
+.CRITICAL .badge,.badge.CRITICAL{background:var(--crit);color:#fff}
+.panel{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:18px}
+.empty{color:var(--muted);font-size:14px;padding:18px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+
+body{display:grid;place-items:center;padding:20px}
+.box{width:100%;max-width:880px;display:grid;grid-template-columns:1fr 1fr;border-radius:22px;overflow:hidden;border:1px solid var(--line);box-shadow:0 30px 80px #000000aa;background:var(--card)}
+@media(max-width:760px){.box{grid-template-columns:1fr}.side{display:none}}
+.side{padding:40px;background:linear-gradient(150deg,#1d3a8a,#4c1d95);display:flex;flex-direction:column;justify-content:space-between;gap:30px}
+.side h2{font-size:28px;line-height:1.2;margin:18px 0 10px}.side p{color:#cdd9ff;font-size:14.5px}
+.side ul{list-style:none;margin-top:10px}.side li{padding:6px 0;font-size:14px;color:#dfe7ff}.side li:before{content:"\2713  ";color:#86efac}
+.form{padding:40px}
+.form h1{font-size:26px;margin-bottom:6px}.form .m{color:var(--muted);font-size:14px;margin-bottom:24px}
+label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
+input{width:100%;padding:13px 14px;border-radius:10px;border:1px solid var(--line);background:#0b1530;color:var(--text);font-size:15px;font-family:inherit;outline:none}
+input:focus{border-color:#4f46e5;box-shadow:0 0 0 3px #4f46e533}
+.form button{width:100%;margin-top:22px;padding:14px}
+.err{display:none;margin-top:14px;padding:11px 13px;border-radius:10px;background:#ef444422;border:1px solid #ef444488;color:#fecaca;font-size:13.5px}
+.hint{margin-top:20px;padding:12px 14px;border-radius:10px;border:1px dashed var(--line);font-size:12.5px;color:var(--muted)}
+.hint b{color:var(--text)}
+.back{display:inline-block;margin-top:18px;color:var(--muted);font-size:13.5px}
+</style></head><body>
+<div class="box">
+  <div class="side">
+    <div><div style="display:flex;align-items:center;gap:11px;font-weight:800;font-size:20px"><div class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div>GridGuard</div>
+    <h2>Control room access</h2><p>Monitor substations, review alerts and approve load-shedding plans.</p></div>
+    <ul><li>Live fault detection</li><li>Priority-aware shedding advice</li><li>Role-based approvals</li></ul>
+  </div>
+  <div class="form">
+    <h1>Sign in</h1><p class="m">Use your operator credentials to continue.</p>
+    <form id="f" autocomplete="on">
+      <label for="u">Username</label><input id="u" name="username" autocomplete="username" required autofocus>
+      <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+      <div class="err" id="e"></div>
+      <button type="submit" id="b">Sign in</button>
+    </form>
+    __HINT__
+    <a class="back" href="/">&larr; Back to home</a>
+  </div>
+</div>
+<script>
+document.getElementById("f").onsubmit=async function(ev){
+  ev.preventDefault();var b=document.getElementById("b"),e=document.getElementById("e");e.style.display="none";b.disabled=true;b.textContent="Signing in...";
+  try{
+    var r=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username:document.getElementById("u").value.trim(),password:document.getElementById("p").value})});
+    var d=await r.json();
+    if(r.ok){location.href="/app";return}
+    e.textContent=d.error||"Sign in failed";e.style.display="block";
+  }catch(x){e.textContent="Network error. Please try again.";e.style.display="block"}
+  b.disabled=false;b.textContent="Sign in";
+};
+</script></body></html>
+'''
+
+
+APP_HTML = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GridGuard Control Room</title>
+<style>
+:root{--bg:#070d1a;--bg2:#0d1730;--card:#111c36;--card2:#16244a;--line:#233156;--text:#e8eefc;--muted:#8fa0c4;
+--ok:#22c55e;--warn:#f59e0b;--crit:#ef4444;--blue:#38bdf8;--violet:#a78bfa}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:"Segoe UI",system-ui,Arial,sans-serif;color:var(--text);min-height:100vh;line-height:1.5;
+background:radial-gradient(1200px 600px at 10% -10%,#16306b55,transparent),radial-gradient(900px 500px at 100% 0%,#5b21b633,transparent),var(--bg)}
+a{color:inherit;text-decoration:none}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);display:grid;place-items:center;box-shadow:0 8px 24px #2563eb55;flex:0 0 auto}
+button,.btn{display:inline-block;border:0;border-radius:10px;padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;
+background:linear-gradient(135deg,#2563eb,#4f46e5);box-shadow:0 6px 18px #2563eb44;transition:transform .15s,opacity .15s;font-family:inherit}
+button:hover,.btn:hover{transform:translateY(-1px)}
+.btn.ghost,button.ghost{background:var(--card);border:1px solid var(--line);box-shadow:none;color:var(--text)}
+button.on{background:linear-gradient(135deg,#16a34a,#15803d)}
+button.danger{background:linear-gradient(135deg,#dc2626,#b91c1c);box-shadow:none}
+button.sm{padding:7px 12px;font-size:12.5px}
+button:disabled{opacity:.6;cursor:wait}
+.badge{font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--ok);color:#052e16;letter-spacing:.5px;white-space:nowrap}
+.WARNING .badge,.badge.WARNING{background:var(--warn);color:#3b2400}
+.CRITICAL .badge,.badge.CRITICAL{background:var(--crit);color:#fff}
+.panel{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:18px}
+.empty{color:var(--muted);font-size:14px;padding:18px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+
+body{display:flex}
+.side{width:236px;flex:0 0 236px;min-height:100vh;position:sticky;top:0;align-self:flex-start;padding:20px 14px;background:#0a1226cc;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:22px}
+.brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:19px;padding:0 6px}
+#nav{display:flex;flex-direction:column;gap:4px}
+#nav a{padding:11px 14px;border-radius:10px;color:var(--muted);font-size:14.5px;display:flex;align-items:center;gap:10px}
+#nav a:hover{background:#16244a;color:var(--text)}#nav a.on{background:linear-gradient(135deg,#2563eb33,#7c3aed33);color:#fff;border:1px solid #3b4fa8}
+.userbox{margin-top:auto;padding:12px;border-radius:12px;background:var(--card);border:1px solid var(--line);font-size:13px}
+.userbox b{display:block;font-size:14px}.userbox span{color:var(--muted);text-transform:capitalize}
+.userbox a{display:block;margin-top:10px;color:var(--blue);font-size:13px}
+main{flex:1;min-width:0;padding:22px 26px 50px}
+.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:20px}
+.top h1{font-size:25px}.top p{color:var(--muted);font-size:13px;margin-top:2px}
+.ctrl{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.live{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);background:var(--card);border:1px solid var(--line);padding:9px 13px;border-radius:999px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);animation:pulse 1.8s infinite}.dot.err{background:var(--crit);animation:none}
+@keyframes pulse{70%{box-shadow:0 0 0 9px #22c55e00}0%{box-shadow:0 0 0 0 #22c55e99}100%{box-shadow:0 0 0 0 #22c55e00}}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:22px}
+.kpi{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:14px;padding:16px}
+.kpi span{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}.kpi b{display:block;font-size:29px;margin-top:5px}.kpi small{color:var(--muted);font-size:12px}
+.sec{display:flex;justify-content:space-between;align-items:baseline;margin:4px 0 12px;flex-wrap:wrap;gap:6px}.sec h2{font-size:17px}.sec small{color:var(--muted);font-size:12.5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:16px;margin-bottom:24px}
+.card{background:linear-gradient(160deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:16px;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--ok)}
+.card.WARNING:before{background:var(--warn)}.card.CRITICAL:before{background:var(--crit)}
+.card.CRITICAL{box-shadow:0 0 0 1px #ef444455,0 10px 30px #ef444422}
+.ch{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.ch h3{font-size:16px}.ch small{display:block;color:var(--muted);font-size:11.5px}
+.g{margin:9px 0}.gl{display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);margin-bottom:5px}
+.gl b{color:var(--text);font-size:13.5px}.gl b.warn{color:var(--warn)}.gl b.crit{color:var(--crit)}
+.bar{height:8px;background:#0a1226;border-radius:99px;position:relative;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;background:var(--ok);transition:width .5s}.bar i.warn{background:var(--warn)}.bar i.crit{background:var(--crit)}
+.bar u{position:absolute;top:0;bottom:0;width:2px;background:#ffffff66}
+.spark{width:100%;height:50px;margin-top:10px;display:block}
+.spark .ln{fill:none;stroke:var(--blue);stroke-width:2.2;vector-effect:non-scaling-stroke}
+.spark .ref{stroke:#ef444488;stroke-dasharray:4 4;stroke-width:1.2;vector-effect:non-scaling-stroke}
+.cap{font-size:11px;color:var(--muted);margin-top:3px}
+.two{display:grid;grid-template-columns:1.15fr 1fr;gap:18px}@media(max-width:1000px){.two{grid-template-columns:1fr}}
+.rec{border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;background:#0b1530}
+.rec.CRITICAL{border-color:#ef444477}.rec.WARNING{border-color:#f59e0b66}
+.rec h4{font-size:14.5px;display:flex;justify-content:space-between;gap:8px}.rec h4 span{font-weight:500;color:var(--muted);font-size:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0}.chip{font-size:11.5px;padding:4px 9px;border-radius:999px;border:1px solid}
+.chip.shed{background:#ef444422;border-color:#ef444488;color:#fecaca}.chip.safe{background:#22c55e22;border-color:#22c55e88;color:#bbf7d0}
+.rec p{font-size:12.5px;color:var(--muted)}
+.dec{margin-top:11px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px}
+.tag{padding:4px 10px;border-radius:999px;font-weight:700;font-size:11.5px}.tag.approved{background:#22c55e26;color:#86efac;border:1px solid #22c55e66}
+.tag.rejected{background:#ef444426;color:#fca5a5;border:1px solid #ef444466}.tag.pending{background:#f59e0b22;color:#fcd34d;border:1px solid #f59e0b66}
+.alert{display:flex;gap:10px;padding:11px 0;border-bottom:1px solid var(--line);font-size:13px}.alert:last-child{border:0}
+.sev{flex:0 0 8px;border-radius:5px;background:var(--warn)}.sev.CRITICAL{background:var(--crit)}.alert b{font-size:13.5px}.alert small{display:block;color:var(--muted);margin-top:2px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}th{text-align:left;color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.6px;padding:10px 12px;border-bottom:1px solid var(--line)}
+td{padding:12px;border-bottom:1px solid var(--line)}tr:last-child td{border:0}.scroll{overflow-x:auto}
+.view{display:none}
+.arch svg{width:100%;height:auto}.arch text{fill:#e8eefc;font-family:inherit}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:16px}
+.kv ul{list-style:none;font-size:13.5px;color:#cbd8f5}.kv li{padding:7px 0;border-bottom:1px solid var(--line)}.kv li:last-child{border:0}
+@media(max-width:860px){body{flex-direction:column}.side{width:100%;flex:0 0 auto;min-height:0;position:static;flex-direction:row;flex-wrap:wrap;align-items:center;padding:12px}
+#nav{flex-direction:row;flex-wrap:wrap}.userbox{margin:0 0 0 auto}main{padding:16px}}
+</style></head><body>
+<aside class="side">
+  <div class="brand"><div class="logo"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div>GridGuard</div>
+  <nav id="nav">
+    <a href="#overview" data-v="overview">Overview</a>
+    <a href="#shedding" data-v="shedding">Shedding &amp; alerts</a>
+    <a href="#substations" data-v="substations">Substations</a>
+    <a href="#architecture" data-v="architecture">System &amp; limits</a>
+  </nav>
+  <div class="userbox"><b id="un"></b><span id="ur"></span><a href="/logout">Sign out</a></div>
+</aside>
+<main>
+  <div class="top">
+    <div><h1 id="vt">Overview</h1><p id="vs">Live status of every monitored substation</p></div>
+    <div class="ctrl">
+      <div class="live"><span class="dot" id="dot"></span><span id="status">connecting...</span></div>
+      <button class="ghost" id="auto">Auto demo: OFF</button>
+      <button id="sim">Run live simulation</button>
+    </div>
+  </div>
+
+  <section class="view" id="v-overview">
+    <div class="kpis">
+      <div class="kpi"><span>Substations online</span><b id="k1">0</b><small>monitored live</small></div>
+      <div class="kpi"><span>Critical</span><b id="k2" style="color:var(--crit)">0</b><small>need action now</small></div>
+      <div class="kpi"><span>Warnings</span><b id="k3" style="color:var(--warn)">0</b><small>watch closely</small></div>
+      <div class="kpi"><span>Load to shed now</span><b id="k4" style="color:var(--blue)">0 MW</b><small>advisory only</small></div>
+      <div class="kpi"><span>Pending approvals</span><b id="k5" style="color:var(--violet)">0</b><small>awaiting decision</small></div>
+    </div>
+    <div class="sec"><h2>Substations</h2><small>Gauge ticks mark warning and critical limits; dashed chart line = 100% capacity</small></div>
+    <div class="grid" id="cards"></div>
+  </section>
+
+  <section class="view" id="v-shedding">
+    <div class="two">
+      <div class="panel"><div class="sec"><h2>Load-shedding recommendations</h2><small>lowest priority first, critical feeders protected</small></div><div id="recs"></div></div>
+      <div class="panel"><div class="sec"><h2>Alert timeline</h2><small>latest events</small></div><div id="alerts"></div></div>
+    </div>
+  </section>
+
+  <section class="view" id="v-substations">
+    <div class="panel"><div class="sec"><h2>All substations</h2><small>latest reading per site</small></div>
+      <div class="scroll"><table><thead><tr><th>Substation</th><th>Status</th><th>Load</th><th>Voltage</th><th>Temperature</th><th>Active faults</th><th>Updated</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+  </section>
+
+  <section class="view" id="v-architecture">
+    <div class="panel arch"><div class="sec"><h2>How the system works</h2><small>serverless on AWS</small></div>
+      <svg viewBox="0 0 900 190" role="img" aria-label="Architecture">
+        <defs><marker id="ar" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8fa0c4"/></marker></defs>
+        <g stroke="#3b4fa8" stroke-width="2" fill="#0b1530">
+          <rect x="10" y="60" width="130" height="70" rx="12"/><rect x="190" y="60" width="150" height="70" rx="12"/><rect x="390" y="60" width="160" height="70" rx="12" fill="#12301f" stroke="#22c55e"/>
+          <rect x="600" y="20" width="140" height="60" rx="12"/><rect x="600" y="110" width="140" height="60" rx="12"/><rect x="780" y="60" width="110" height="70" rx="12" fill="#2a1b4d" stroke="#a78bfa"/>
+        </g>
+        <g font-size="14" font-weight="700" text-anchor="middle"><text x="75" y="92">Substations</text><text x="265" y="92">HTTPS endpoint</text><text x="470" y="92">AWS Lambda</text><text x="670" y="48">DynamoDB</text><text x="670" y="138">CloudWatch</text><text x="835" y="92">Dashboard</text></g>
+        <g font-size="11.5" text-anchor="middle" fill="#8fa0c4"><text x="75" y="112">load, voltage, temp</text><text x="265" y="112">API key / session</text><text x="470" y="112">detect + recommend</text><text x="670" y="66">readings, alerts</text><text x="670" y="156">logs and alarms</text><text x="835" y="112">you are here</text></g>
+        <g stroke="#8fa0c4" stroke-width="2" marker-end="url(#ar)" fill="none"><path d="M140 95 L186 95"/><path d="M340 95 L386 95"/><path d="M550 85 L596 55"/><path d="M550 105 L596 135"/><path d="M740 55 L776 85"/></g>
+      </svg>
+    </div>
+    <div class="kv">
+      <div class="panel"><div class="sec"><h2>Detection limits</h2></div><ul>
+        <li>Load: warning above 90%, critical above 100% of capacity</li>
+        <li>Voltage: warning outside 0.95-1.05 pu, critical outside 0.90-1.10 pu</li>
+        <li>Transformer: warning above 85 C, critical above 100 C</li>
+        <li>Early warning: temperature trend predicts critical within 10 minutes</li></ul></div>
+      <div class="panel"><div class="sec"><h2>Shedding policy</h2></div><ul>
+        <li>Residential feeders are shed first, then commercial, then industrial</li>
+        <li>Critical feeders (hospitals) are never shed</li>
+        <li>Every recommendation needs administrator approval</li>
+        <li>Decisions are stored with user and time</li></ul></div>
+      <div class="panel"><div class="sec"><h2>Security and reliability</h2></div><ul>
+        <li>Signed HttpOnly session cookies, role-based access</li>
+        <li>API-key protected telemetry ingestion</li>
+        <li>Input validation, unknown devices rejected</li>
+        <li>Least-privilege database permissions</li></ul></div>
+    </div>
+  </section>
+</main>
+<script>
+var USER="__USER__",ROLE="__ROLE__";
+var TITLES={overview:["Overview","Live status of every monitored substation"],shedding:["Shedding & alerts","Review advice and approve or reject load shedding"],substations:["Substations","Latest reading for every site"],architecture:["System & limits","How the platform works and what it enforces"]};
+function esc(s){var d=document.createElement("div");d.textContent=String(s);return d.innerHTML}
+function clamp(x){return Math.max(0,Math.min(100,x))}
+function stLoad(v){return v>100?"crit":v>90?"warn":"ok"}
+function stVolt(v){return(v<0.90||v>1.10)?"crit":(v<0.95||v>1.05)?"warn":"ok"}
+function stTemp(v){return v>100?"crit":v>85?"warn":"ok"}
+function gauge(label,text,pct,st,ticks){return '<div class="g"><div class="gl"><span>'+label+'</span><b class="'+st+'">'+esc(text)+'</b></div><div class="bar"><i class="'+st+'" style="width:'+clamp(pct)+'%"></i>'+ticks.map(function(t){return '<u style="left:'+t+'%"></u>'}).join("")+'</div></div>'}
+function spark(hist){
+  var w=240,h=50;if(!hist||hist.length<2)return '<div class="cap">collecting trend data...</div>';
+  var pts=hist.map(function(p,i){var v=Math.min(Math.max(p.load_pct,40),130);return[i*(w/(hist.length-1)),h-((v-40)/90)*h]});
+  var d=pts.map(function(p,i){return(i?"L":"M")+p[0].toFixed(1)+" "+p[1].toFixed(1)}).join(" ");var ref=h-((100-40)/90)*h;
+  return '<svg class="spark" viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><line class="ref" x1="0" x2="'+w+'" y1="'+ref+'" y2="'+ref+'"/><path class="ln" d="'+d+'"/></svg><div class="cap">Load trend (last '+hist.length+' readings)</div>'}
+function card(s){
+  return '<div class="card '+esc(s.status)+'"><div class="ch"><div><h3>'+esc(s.substation_id)+'</h3><small>updated '+esc(new Date(s.timestamp).toLocaleTimeString())+'</small></div><span class="badge">'+esc(s.status)+'</span></div>'+
+    gauge("Load",s.load_pct.toFixed(1)+"%",s.load_pct/130*100,stLoad(s.load_pct),[90/130*100,100/130*100])+
+    gauge("Voltage",s.voltage_pu.toFixed(3)+" pu",(s.voltage_pu-0.85)/0.30*100,stVolt(s.voltage_pu),[33.3,66.7])+
+    gauge("Transformer temp",s.temp_c.toFixed(1)+" C",(s.temp_c-40)/80*100,stTemp(s.temp_c),[56.25,75])+spark(s.history)+'</div>'}
+function decisionHtml(s){
+  var d=s.decision;
+  if(d)return '<div class="dec"><span class="tag '+esc(d.status)+'">'+esc(d.status.toUpperCase())+'</span><span>by '+esc(d.by)+' at '+esc(new Date(d.at).toLocaleTimeString())+'</span></div>';
+  if(ROLE==="admin")return '<div class="dec"><span class="tag pending">PENDING</span><button class="sm" data-act="approved" data-sid="'+esc(s.substation_id)+'" data-ts="'+esc(s.timestamp)+'">Approve</button><button class="sm danger" data-act="rejected" data-sid="'+esc(s.substation_id)+'" data-ts="'+esc(s.timestamp)+'">Reject</button></div>';
+  return '<div class="dec"><span class="tag pending">PENDING</span><span>waiting for an administrator</span></div>'}
+function rec(s){
+  var r=s.recommendation;if(!r)return"";
+  var chips=r.shed_feeders.map(function(f){return '<span class="chip shed">shed: '+esc(f)+'</span>'}).join("")+r.protected.map(function(f){return '<span class="chip safe">protected: '+esc(f)+'</span>'}).join("");
+  return '<div class="rec '+esc(s.status)+'"><h4>'+esc(s.substation_id)+'<span>'+esc(r.shed_mw)+' MW for '+esc(r.duration_min)+' min</span></h4><div class="chips">'+chips+'</div><p>'+esc(r.message)+'</p>'+decisionHtml(s)+'</div>'}
+function row(s){
+  var f=(s.faults||[]).map(function(x){return x.type.replace("_"," ")}).join(", ")||"none";
+  return '<tr><td><b>'+esc(s.substation_id)+'</b></td><td><span class="badge '+esc(s.status)+'">'+esc(s.status)+'</span></td><td>'+s.load_pct.toFixed(1)+'%</td><td>'+s.voltage_pu.toFixed(3)+' pu</td><td>'+s.temp_c.toFixed(1)+' C</td><td>'+esc(f)+'</td><td>'+esc(new Date(s.timestamp).toLocaleTimeString())+'</td></tr>'}
+async function load(){
+  try{
+    var r=await fetch("/latest");
+    if(r.status===401){location.href="/login";return}
+    if(!r.ok)throw new Error("API "+r.status);
+    var d=await r.json(),subs=d.substations;
+    document.getElementById("k1").textContent=subs.length;
+    document.getElementById("k2").textContent=subs.filter(function(s){return s.status==="CRITICAL"}).length;
+    document.getElementById("k3").textContent=subs.filter(function(s){return s.status==="WARNING"}).length;
+    document.getElementById("k4").textContent=subs.reduce(function(a,s){return a+(s.recommendation?s.recommendation.shed_mw:0)},0).toFixed(0)+" MW";
+    document.getElementById("k5").textContent=subs.filter(function(s){return s.recommendation&&!s.decision}).length;
+    document.getElementById("cards").innerHTML=subs.length?subs.map(card).join(""):'<div class="empty" style="grid-column:1/-1">No telemetry yet. Press <b>Run live simulation</b> or turn on <b>Auto demo</b>.</div>';
+    document.getElementById("recs").innerHTML=subs.map(rec).join("")||'<div class="empty">All substations are within safe limits. No shedding needed.</div>';
+    document.getElementById("alerts").innerHTML=d.alerts.length?d.alerts.map(function(a){
+      var f=a.faults.map(function(x){return x.type.replace("_"," ")+" ("+x.severity.toLowerCase()+")"}).join(", ");
+      var dc=a.decision?' <span class="tag '+esc(a.decision.status)+'">'+esc(a.decision.status)+'</span>':"";
+      return '<div class="alert"><div class="sev '+esc(a.status)+'"></div><div><b>'+esc(a.substation_id)+'</b> '+esc(f)+dc+'<small>'+esc(new Date(a.timestamp).toLocaleString())+'</small></div></div>'}).join(""):'<div class="empty">No alerts yet.</div>';
+    document.getElementById("rows").innerHTML=subs.length?subs.map(row).join(""):'<tr><td colspan="7" class="empty">No data yet.</td></tr>';
+    document.getElementById("dot").className="dot";
+    document.getElementById("status").textContent="Live - updated "+new Date().toLocaleTimeString();
+  }catch(e){document.getElementById("dot").className="dot err";document.getElementById("status").textContent="Connection problem: "+e.message}
+}
+async function simulate(){try{var r=await fetch("/simulate",{method:"POST"});if(r.status===401){location.href="/login";return}await load()}catch(e){}}
+document.getElementById("sim").onclick=async function(){this.disabled=true;try{await simulate()}finally{this.disabled=false}};
+var timer=null;
+document.getElementById("auto").onclick=function(){
+  if(timer){clearInterval(timer);timer=null;this.textContent="Auto demo: OFF";this.className="ghost"}
+  else{simulate();timer=setInterval(simulate,6000);this.textContent="Auto demo: ON";this.className="on"}};
+document.getElementById("recs").onclick=async function(ev){
+  var b=ev.target.closest("button[data-act]");if(!b)return;b.disabled=true;
+  try{
+    var r=await fetch("/api/decision",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({substation_id:b.dataset.sid,timestamp:b.dataset.ts,decision:b.dataset.act})});
+    if(r.status===401){location.href="/login";return}
+    if(!r.ok){var e=await r.json();alert(e.error||"Could not save decision")}
+    await load();
+  }catch(x){alert("Network error")}
+};
+function route(){
+  var h=(location.hash||"#overview").slice(1);if(!TITLES[h])h="overview";
+  document.querySelectorAll(".view").forEach(function(v){v.style.display=v.id==="v-"+h?"block":"none"});
+  document.querySelectorAll("#nav a").forEach(function(a){a.className=a.dataset.v===h?"on":""});
+  document.getElementById("vt").textContent=TITLES[h][0];document.getElementById("vs").textContent=TITLES[h][1];
+}
+document.getElementById("un").textContent=USER;document.getElementById("ur").textContent=ROLE;
+window.onhashchange=route;route();load();setInterval(load,4000);
+</script></body></html>
+'''
